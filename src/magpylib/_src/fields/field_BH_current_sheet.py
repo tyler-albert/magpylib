@@ -164,7 +164,7 @@ def _elementar_current_sheet_Hfield(
     mask_plane = ~(mask0 | mask1 | mask2 | mask3) & in_plane
     mask_general = ~in_plane
 
-    special_cases = not all(mask_general)
+    special_cases = not np.all(mask_general)
 
     # allocate
     H = np.zeros_like(observers, dtype=float)
@@ -571,6 +571,27 @@ def _BHJM_current_trisheet(
     -------
     field as shape (n_observers, 3)
     """
+    # Fast path when all instances share vertex/face shapes (non-object ndarrays)
+    if (
+        isinstance(vertices, np.ndarray)
+        and vertices.dtype != object
+        and isinstance(faces, np.ndarray)
+        and faces.dtype != object
+        and isinstance(current_densities, np.ndarray)
+        and current_densities.dtype != object
+    ):
+        n0, n_f = faces.shape[:2]
+        trias = vertices[np.arange(n0)[:, np.newaxis, np.newaxis], faces].reshape(
+            -1, 3, 3
+        )
+        bb = _BHJM_current_sheet(
+            field=field,
+            observers=np.repeat(observers, n_f, axis=0),
+            vertices=trias,
+            current_densities=current_densities.reshape(-1, 3),
+        )
+        return bb.reshape(n0, n_f, 3).sum(axis=1)
+
     # number of triangles per instance
     no_tris = [len(f) for f in faces]
     n = sum(no_tris)
@@ -620,23 +641,34 @@ def _BHJM_current_tristrip(
     Note: This is not easily vectorized, as vertices inputs can be ragged arrays
     when two TriangleStrips with different vertex lengths are given.
     """
+    # Fast path when all strips have the same vertex count (non-object ndarray)
+    n0, n_f = len(observers), 0
+    if isinstance(vertices, np.ndarray) and vertices.dtype != object:
+        n_f = vertices.shape[1] - 2
+        OBS = np.repeat(observers, n_f, axis=0)
+        VERT = np.stack(
+            (vertices[:, :-2], vertices[:, 1:-1], vertices[:, 2:]), axis=2
+        ).reshape(-1, 3, 3)
+        curr = np.repeat(current, n_f, axis=0)
+        no_tris = None
+    else:
+        # number of triangles per instance
+        no_tris = [len(v) - 2 for v in vertices]
+        n = sum(no_tris)
 
-    # number of triangles per instance
-    no_tris = [len(v) - 2 for v in vertices]
-    n = sum(no_tris)
+        # create obs input
+        OBS = np.repeat(observers, no_tris, axis=0)
 
-    # create obs input
-    OBS = np.repeat(observers, no_tris, axis=0)
-
-    # create triangles
-    VERT = np.zeros((n, 3, 3), dtype=float)
-    jj = 0
-    for v in vertices:
-        for i in range(len(v) - 2):
-            VERT[jj, 0] = v[i]
-            VERT[jj, 1] = v[i + 1]
-            VERT[jj, 2] = v[i + 2]
-            jj += 1
+        # create triangles
+        VERT = np.zeros((n, 3, 3), dtype=float)
+        jj = 0
+        for v in vertices:
+            for i in range(len(v) - 2):
+                VERT[jj, 0] = v[i]
+                VERT[jj, 1] = v[i + 1]
+                VERT[jj, 2] = v[i + 2]
+                jj += 1
+        curr = np.repeat(current, no_tris, axis=0)
 
     # create current density input
     v1 = VERT[:, 1] - VERT[:, 0]
@@ -645,17 +677,12 @@ def _BHJM_current_tristrip(
     v2v2 = np.sum(v2 * v2, axis=1)
     v1v2 = np.sum(v1 * v2, axis=1)
 
-    CD = np.zeros((n, 3), dtype=float)
+    CD = np.zeros((len(VERT), 3), dtype=float)
 
     # catch two times the same vertex in one triangle, and set CD to zero there
     mask = (v2v2 != 0) * (v1v1 != 0)
     h = np.sqrt(v1v1[mask] - (v1v2[mask] ** 2 / v2v2[mask]))
-    CD[mask] = (
-        v2[mask]
-        / (np.sqrt(v2v2[mask]) * h / np.repeat(current, no_tris, axis=0)[mask])[
-            :, np.newaxis
-        ]
-    )
+    CD[mask] = v2[mask] / (np.sqrt(v2v2[mask]) * h / curr[mask])[:, np.newaxis]
 
     # compute field for all instances
     BB = _BHJM_current_sheet(
@@ -664,6 +691,9 @@ def _BHJM_current_tristrip(
         vertices=VERT,
         current_densities=CD,
     )
+
+    if no_tris is None:
+        return BB.reshape(n0, n_f, 3).sum(axis=1)
 
     # sum over triangles of same strip
     B = np.zeros_like(observers, dtype=float)
